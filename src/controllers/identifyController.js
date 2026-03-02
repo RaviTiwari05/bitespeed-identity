@@ -1,6 +1,22 @@
 const Contact = require("../models/Contact");
 const { Op } = require("sequelize");
 
+async function getRootPrimary(contact) {
+  if (contact.linkPrecedence === "primary") return contact;
+
+  let parent = await Contact.findOne({
+    where: { id: contact.linkedId },
+  });
+
+  while (parent && parent.linkPrecedence !== "primary") {
+    parent = await Contact.findOne({
+      where: { id: parent.linkedId },
+    });
+  }
+
+  return parent;
+}
+
 exports.identify = async (req, res) => {
   try {
     const { email, phoneNumber } = req.body;
@@ -11,26 +27,28 @@ exports.identify = async (req, res) => {
       });
     }
 
+
     const matchingContacts = await Contact.findAll({
       where: {
         [Op.or]: [
-          { email: email || null },
-          { phoneNumber: phoneNumber || null },
-        ],
+          email ? { email } : null,
+          phoneNumber ? { phoneNumber } : null,
+        ].filter(Boolean),
       },
       order: [["createdAt", "ASC"]],
     });
 
+
     if (matchingContacts.length === 0) {
       const newContact = await Contact.create({
-        email,
-        phoneNumber,
+        email: email || null,
+        phoneNumber: phoneNumber || null,
         linkPrecedence: "primary",
       });
 
       return res.status(200).json({
         contact: {
-          primaryContatctId: newContact.id,
+          primaryContactId: newContact.id,
           emails: email ? [email] : [],
           phoneNumbers: phoneNumber ? [phoneNumber] : [],
           secondaryContactIds: [],
@@ -38,67 +56,99 @@ exports.identify = async (req, res) => {
       });
     }
 
-    // Find oldest primary
-    let primaryContact = matchingContacts.find(
-      (c) => c.linkPrecedence === "primary"
-    );
 
-    if (!primaryContact) {
-      primaryContact = matchingContacts[0];
+    let rootPrimaries = [];
+
+    for (let contact of matchingContacts) {
+      const root = await getRootPrimary(contact);
+      if (root) rootPrimaries.push(root);
     }
 
-    // Convert other primaries to secondary
-    const primaryContacts = matchingContacts.filter(
-      (c) => c.linkPrecedence === "primary"
-    );
+  
+    rootPrimaries = [
+      ...new Map(rootPrimaries.map((item) => [item.id, item])).values(),
+    ];
 
-    for (let p of primaryContacts) {
-      if (p.id !== primaryContact.id) {
-        await p.update({
+  
+    rootPrimaries.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    const mainPrimary = rootPrimaries[0];
+
+    
+    if (rootPrimaries.length > 1) {
+      for (let i = 1; i < rootPrimaries.length; i++) {
+        await rootPrimaries[i].update({
           linkPrecedence: "secondary",
-          linkedId: primaryContact.id,
+          linkedId: mainPrimary.id,
         });
+
+      
+        await Contact.update(
+          { linkedId: mainPrimary.id },
+          {
+            where: { linkedId: rootPrimaries[i].id },
+          }
+        );
       }
     }
 
-    // Create secondary if new combination
-    const existsExact = matchingContacts.some(
-      (c) => c.email === email && c.phoneNumber === phoneNumber
+    
+    const allRelatedContacts = await Contact.findAll({
+      where: {
+        [Op.or]: [
+          { id: mainPrimary.id },
+          { linkedId: mainPrimary.id },
+        ],
+      },
+      order: [["createdAt", "ASC"]],
+    });
+
+  
+    const exactMatch = allRelatedContacts.some(
+      (c) =>
+        c.email === (email || null) &&
+        c.phoneNumber === (phoneNumber || null)
     );
 
-    if (!existsExact) {
+    if (!exactMatch) {
       await Contact.create({
-        email,
-        phoneNumber,
-        linkedId: primaryContact.id,
+        email: email || null,
+        phoneNumber: phoneNumber || null,
+        linkedId: mainPrimary.id,
         linkPrecedence: "secondary",
       });
     }
 
-    const allLinked = await Contact.findAll({
+    
+    const updatedContacts = await Contact.findAll({
       where: {
         [Op.or]: [
-          { id: primaryContact.id },
-          { linkedId: primaryContact.id },
+          { id: mainPrimary.id },
+          { linkedId: mainPrimary.id },
         ],
       },
+      order: [["createdAt", "ASC"]],
     });
 
-    const emails = [...new Set(allLinked.map(c => c.email).filter(Boolean))];
-    const phoneNumbers = [...new Set(allLinked.map(c => c.phoneNumber).filter(Boolean))];
-    const secondaryIds = allLinked
-      .filter(c => c.linkPrecedence === "secondary")
-      .map(c => c.id);
+    const emails = [
+      ...new Set(updatedContacts.map((c) => c.email).filter(Boolean)),
+    ];
+
+    const phoneNumbers = [
+      ...new Set(updatedContacts.map((c) => c.phoneNumber).filter(Boolean)),
+    ];
+
+    const secondaryContactIds = updatedContacts
+      .filter((c) => c.linkPrecedence === "secondary")
+      .map((c) => c.id);
 
     return res.status(200).json({
       contact: {
-        primaryContatctId: primaryContact.id,
+        primaryContactId: mainPrimary.id,
         emails,
         phoneNumbers,
-        secondaryContactIds: secondaryIds,
+        secondaryContactIds,
       },
     });
-
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Internal server error" });
